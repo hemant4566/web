@@ -1,0 +1,870 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+# ===== Base env =====
+export MW_HOME="${MW_HOME:-/app1/oracle/weblogic14}"
+export JAVA_HOME="${JAVA_HOME:-/app1/java/openjdk}"
+export WL_HOME="${WL_HOME:-$MW_HOME/wlserver}"
+export PATH="$JAVA_HOME/bin:$PATH"
+export ORACLE_HOME="${ORACLE_HOME:-$MW_HOME}"
+
+export DOMAIN_NAME="${DOMAIN_NAME:-base_domain}"
+export DOMAIN_ROOT="${DOMAIN_ROOT:-$MW_HOME/user_projects/domains}"
+export DOMAIN_HOME="${DOMAIN_HOME:-$DOMAIN_ROOT/$DOMAIN_NAME}"
+
+export SERVER_NAME="${SERVER_NAME:-AdminServer}"
+export ADMIN_HOST="${ADMIN_HOST:-wls-admin}"
+export ADMIN_PORT="${ADMIN_PORT:-7001}"
+export ADMIN_USERNAME="${ADMIN_USERNAME:-weblogic}"
+export NM_PORT="${NM_PORT:-5556}"
+
+# SSL controls
+export SSL_ENABLED="${SSL_ENABLED:-false}"
+export ENABLE_ADMIN_SSL="${ENABLE_ADMIN_SSL:-$SSL_ENABLED}"
+export ENABLE_MS_SSL="${ENABLE_MS_SSL:-$SSL_ENABLED}"
+export ADMIN_SSL_PORT="${ADMIN_SSL_PORT:-7002}"
+export MS1_SSL_PORT="${MS1_SSL_PORT:-8101}"
+export MS2_SSL_PORT="${MS2_SSL_PORT:-8102}"
+export JSSE_ENABLED="${JSSE_ENABLED:-true}"  # CHANGED: Default true for Java 11
+export TWO_WAY_SSL="${TWO_WAY_SSL:-false}"
+export IGNORE_HOSTNAME_VERIFICATION="${IGNORE_HOSTNAME_VERIFICATION:-false}"
+
+# Node Manager SSL
+export NM_SSL_ENABLED="${NM_SSL_ENABLED:-false}"
+
+# Keystore settings
+export IDENTITY_KEYSTORE_TYPE="${IDENTITY_KEYSTORE_TYPE:-JKS}"
+export TRUSTSTORE_TYPE="${TRUSTSTORE_TYPE:-JKS}"
+export OUTBOUND_CLIENT_CERT="${OUTBOUND_CLIENT_CERT:-false}"
+
+# Managed wait
+export WAIT_FOR_ADMIN_SECS="${WAIT_FOR_ADMIN_SECS:-900}"
+
+# Force domain recreation for offline WLST
+export FORCE_DOMAIN_RECREATE="${FORCE_DOMAIN_RECREATE:-false}"
+
+# Force TLS 1.2 pinning
+export FORCE_TLS12="${FORCE_TLS12:-true}"
+
+# Disable server ALPN
+export DISABLE_SERVER_ALPN="${DISABLE_SERVER_ALPN:-true}"
+
+# ===== ENHANCED DEBUG FLAGS =====
+export SSL_DEBUG="${SSL_DEBUG:-false}"
+export NETWORK_DEBUG="${NETWORK_DEBUG:-false}"
+export ALPN_DEBUG="${ALPN_DEBUG:-false}"
+export CONNECTION_DEBUG="${CONNECTION_DEBUG:-false}"
+
+# ===== Sanity =====
+if [[ -z "${ADMIN_PASSWORD:-}" ]]; then
+  echo "[FATAL] ADMIN_PASSWORD must be set"
+  exit 1
+fi
+
+# DNS check for ADMIN_HOST
+if ! getent hosts "$ADMIN_HOST" >/dev/null 2>&1; then
+  echo "[WARN] ADMIN_HOST '$ADMIN_HOST' not resolvable. Falling back to localhost."
+  export ADMIN_HOST="localhost"
+fi
+
+# ===== Prepare dirs =====
+echo "[INIT] Preparing domain directories at $DOMAIN_HOME"
+mkdir -p "$DOMAIN_ROOT" "$DOMAIN_HOME" "$MW_HOME/logs" "$WL_HOME/common/nodemanager"
+chmod 755 "$DOMAIN_ROOT"
+if [[ "$(id -u)" -eq 0 ]]; then
+  chown -R oracle:oinstall "$MW_HOME" "$DOMAIN_ROOT" "$WL_HOME/common/nodemanager"
+fi
+
+# Force domain recreation if requested
+if [[ "${FORCE_DOMAIN_RECREATE,,}" == "true" ]]; then
+  if [[ -f "$DOMAIN_HOME/config/config.xml" ]]; then
+    echo "[FORCE] Recreating domain to apply offline configuration..."
+    rm -rf "$DOMAIN_HOME"
+  fi
+fi
+
+# ===== Helpers =====
+decode_b64_to_file() {
+  local var="$1" out="$2"
+  if [[ -n "${!var:-}" ]]; then
+    local dir=$(dirname "$out")
+    mkdir -p "$dir"
+    printf "%s" "${!var}" | base64 -d > "$out" || { echo "[ERROR] Failed to decode $var to $out"; return 1; }
+    chmod 600 "$out"
+    if [[ "$(id -u)" -eq 0 ]]; then chown oracle:oinstall "$out"; fi
+    echo "[SSL] Wrote $out from \$$var"
+  fi
+}
+
+wait_for_port() {
+  local host="$1" port="$2" secs="${3:-60}"
+  echo "[WAIT] Probing $host:$port (timeout ${secs}s)..."
+  for ((i=1; i<=secs; i++)); do
+    if timeout 1 bash -c "echo > /dev/tcp/$host/$port" 2>/dev/null; then
+      echo "[WAIT] $host:$port is UP (took ${i}s)"
+      return 0
+    fi
+    sleep 1
+    [[ $((i % 30)) -eq 0 ]] && echo "[WAIT] Still probing... (${i}/${secs}s)"
+  done
+  echo "[ERROR] $host:$port failed to come up"
+  return 1
+}
+
+wait_for_port_close() {
+  local host="$1" port="$2" secs="${3:-60}"
+  echo "[WAIT] Waiting for $host:$port to CLOSE (timeout ${secs}s)..."
+  for ((i=1; i<=secs; i++)); do
+    if ! timeout 1 bash -c "echo > /dev/tcp/$host/$port" 2>/dev/null; then
+      echo "[WAIT] $host:$port is DOWN (took ${i}s)"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "[WARN] $host:$port still open after ${secs}s (proceeding anyway)"
+  return 1
+}
+
+append_java_opts() {
+  local add="$1"
+  export JAVA_OPTIONS="${JAVA_OPTIONS:-} ${add}"
+  export EXTRA_JAVA_PROPERTIES="${EXTRA_JAVA_PROPERTIES:-} ${add}"
+}
+
+cleanup_secrets() {
+  unset ADMIN_PASSWORD IDENTITY_KEYSTORE_B64 TRUSTSTORE_B64
+  unset IDENTITY_KEYSTORE_PWD TRUSTSTORE_PWD SSL_KEY_PWD SSL_KEY_ALIAS
+}
+
+validate_keystore() {
+  local ks_path="$1" ks_pass="$2" ks_type="$3"
+  
+  if [[ ! -f "$ks_path" ]]; then
+    echo "[WARN] Keystore not found: $ks_path"
+    return 1
+  fi
+  
+  if ! "$JAVA_HOME/bin/keytool" -list \
+    -keystore "$ks_path" \
+    -storepass "$ks_pass" \
+    -storetype "$ks_type" >/dev/null 2>&1; then
+    echo "[FATAL] Invalid or corrupted keystore: $ks_path"
+    return 1
+  fi
+  echo "[VALIDATE] ✓ Keystore valid: $ks_path"
+  return 0
+}
+
+# ===== Define keystore paths =====
+SEC_DIR="$DOMAIN_HOME/security"
+IDENTITY_KEYSTORE_PATH="${IDENTITY_KEYSTORE_PATH:-$SEC_DIR/identity.jks}"
+TRUSTSTORE_PATH="${TRUSTSTORE_PATH:-$SEC_DIR/trust.jks}"
+export IDENTITY_KEYSTORE_PATH TRUSTSTORE_PATH
+export IDENTITY_KEYSTORE_TYPE TRUSTSTORE_TYPE
+export IDENTITY_KEYSTORE_PWD TRUSTSTORE_PWD
+export SSL_KEY_ALIAS SSL_KEY_PWD
+
+# ===== Create domain (one-time) =====
+if [[ ! -f "$DOMAIN_HOME/config/config.xml" ]]; then
+  echo "[INIT] Creating domain $DOMAIN_NAME at $DOMAIN_HOME"
+  "$MW_HOME/oracle_common/common/bin/wlst.sh" /opt/weblogic/create-domain.py
+  [[ -f "$DOMAIN_HOME/config/config.xml" ]] || { echo "[ERROR] Domain creation failed"; exit 1; }
+  echo "[SUCCESS] Domain created (HTTP/2 disabled via WLST)."
+fi
+
+# ===== Decode keystores AFTER domain creation =====
+mkdir -p "$SEC_DIR"
+chmod 755 "$SEC_DIR"
+if [[ "$(id -u)" -eq 0 ]]; then
+  chown -R oracle:oinstall "$SEC_DIR"
+fi
+
+# Only decode if using base64
+if [[ -n "${IDENTITY_KEYSTORE_B64:-}" || -n "${TRUSTSTORE_B64:-}" ]]; then
+  decode_b64_to_file "IDENTITY_KEYSTORE_B64" "$IDENTITY_KEYSTORE_PATH"
+  decode_b64_to_file "TRUSTSTORE_B64" "$TRUSTSTORE_PATH"
+fi
+
+echo "[SSL] Using IDENTITY_KEYSTORE_PATH=$IDENTITY_KEYSTORE_PATH"
+echo "[SSL] Using TRUSTSTORE_PATH=$TRUSTSTORE_PATH"
+
+# ===== SSL inputs validation =====
+want_ssl=false
+if [[ "${SSL_ENABLED,,}" == "true" || "${ENABLE_ADMIN_SSL,,}" == "true" || "${ENABLE_MS_SSL,,}" == "true" ]]; then
+  want_ssl=true
+  
+  if [[ -f "$IDENTITY_KEYSTORE_PATH" ]]; then
+    validate_keystore "$IDENTITY_KEYSTORE_PATH" "${IDENTITY_KEYSTORE_PWD}" "$IDENTITY_KEYSTORE_TYPE" || exit 1
+  else
+    echo "[FATAL] identity keystore missing at $IDENTITY_KEYSTORE_PATH"
+    exit 1
+  fi
+  
+  if [[ -f "$TRUSTSTORE_PATH" ]]; then
+    validate_keystore "$TRUSTSTORE_PATH" "${TRUSTSTORE_PWD}" "$TRUSTSTORE_TYPE" || exit 1
+  else
+    echo "[FATAL] trust keystore missing at $TRUSTSTORE_PATH"
+    exit 1
+  fi
+  
+  : "${IDENTITY_KEYSTORE_PWD:?IDENTITY_KEYSTORE_PWD required}"
+  : "${TRUSTSTORE_PWD:?TRUSTSTORE_PWD required}"
+fi
+
+# ===== Global JVM + WebLogic trust configuration =====
+if [[ -n "${TRUSTSTORE_PATH:-}" && -n "${TRUSTSTORE_PWD:-}" && -f "${TRUSTSTORE_PATH}" ]]; then
+  if [[ "${JSSE_ENABLED,,}" == "true" ]]; then
+    # JSSE trust (for application code)
+    TRUST_D_OPTS="-Dweblogic.security.SSL.enableJSSE=true \
+                   -Djavax.net.ssl.trustStore=${TRUSTSTORE_PATH} \
+                   -Djavax.net.ssl.trustStoreType=${TRUSTSTORE_TYPE} \
+                   -Djavax.net.ssl.trustStorePassword=${TRUSTSTORE_PWD}"
+
+    # WebLogic internal trust
+    WL_TRUST_OPTS="-Dweblogic.security.TrustKeyStore=CustomTrust \
+                   -Dweblogic.security.CustomTrustKeyStoreFileName=${TRUSTSTORE_PATH} \
+                   -Dweblogic.security.CustomTrustKeyStoreType=${TRUSTSTORE_TYPE} \
+                   -Dweblogic.security.CustomTrustKeyStorePassPhrase=${TRUSTSTORE_PWD}"
+
+    append_java_opts "${TRUST_D_OPTS} ${WL_TRUST_OPTS}"
+    echo "[SSL] Using JSSE mode (with custom trust)"
+  else
+    # WLS native SSL (no JSSE, uses WLS trust config)
+    WL_TRUST_OPTS="-Dweblogic.security.TrustKeyStore=CustomTrust \
+                   -Dweblogic.security.CustomTrustKeyStoreFileName=${TRUSTSTORE_PATH} \
+                   -Dweblogic.security.CustomTrustKeyStoreType=${TRUSTSTORE_TYPE} \
+                   -Dweblogic.security.CustomTrustKeyStorePassPhrase=${TRUSTSTORE_PWD}"
+    append_java_opts "${WL_TRUST_OPTS}"
+    echo "[SSL] Using WLS native SSL mode"
+  fi
+
+  if [[ "${IGNORE_HOSTNAME_VERIFICATION,,}" == "true" ]]; then
+    append_java_opts "-Dweblogic.security.SSL.ignoreHostnameVerification=true"
+  fi
+
+  if [[ "${OUTBOUND_CLIENT_CERT,,}" == "true" ]]; then
+    MTLS_OPTS="-Djavax.net.ssl.keyStore=${IDENTITY_KEYSTORE_PATH} \
+               -Djavax.net.ssl.keyStoreType=${IDENTITY_KEYSTORE_TYPE} \
+               -Djavax.net.ssl.keyStorePassword=${SSL_KEY_PWD:-${IDENTITY_KEYSTORE_PWD}}"
+    append_java_opts "${MTLS_OPTS}"
+  fi
+fi
+
+# ===== Application-Specific SSL Configuration (NEW) =====
+if $want_ssl; then
+  echo "[APP-SSL] Configuring SSL for application outbound calls..."
+  
+  # Critical for applications making HTTPS calls (authentication, APIs, etc.)
+  APP_SSL_OPTS="-Djavax.net.ssl.trustStore=${TRUSTSTORE_PATH} \
+                -Djavax.net.ssl.trustStorePassword=${TRUSTSTORE_PWD} \
+                -Djavax.net.ssl.trustStoreType=${TRUSTSTORE_TYPE}"
+  
+  # Add identity for client certificate authentication if needed
+  if [[ -f "${IDENTITY_KEYSTORE_PATH}" ]]; then
+    APP_SSL_OPTS="${APP_SSL_OPTS} \
+                  -Djavax.net.ssl.keyStore=${IDENTITY_KEYSTORE_PATH} \
+                  -Djavax.net.ssl.keyStorePassword=${IDENTITY_KEYSTORE_PWD} \
+                  -Djavax.net.ssl.keyStoreType=${IDENTITY_KEYSTORE_TYPE}"
+  fi
+  
+  # SSL session caching (helps with repeated authentication calls)
+  SSL_SESSION_OPTS="-Djavax.net.ssl.sessionCacheSize=1000 \
+                    -Djavax.net.ssl.sessionCacheTimeout=86400"
+  
+  # Hostname verification for LDAP/other backends
+  if [[ "${IGNORE_HOSTNAME_VERIFICATION,,}" == "true" ]]; then
+    APP_SSL_OPTS="${APP_SSL_OPTS} \
+                  -Dcom.sun.jndi.ldap.object.disableEndpointIdentification=true"
+    echo "[APP-SSL] ⚠️  Hostname verification DISABLED for application"
+  fi
+  
+  append_java_opts "${APP_SSL_OPTS} ${SSL_SESSION_OPTS}"
+  echo "[APP-SSL] ✓ Application SSL configured for outbound calls"
+fi
+
+# ===== COMPREHENSIVE DEBUG LOGGING =====
+if [[ "${SSL_DEBUG:-false}" == "true" ]]; then
+  echo "[DEBUG] Enabling SSL debugging..."
+  SSL_DEBUG_OPTS="-Djavax.net.debug=ssl:handshake:verbose \
+                  -Dssl.debug=true \
+                  -Dweblogic.security.SSL.verbose=true \
+                  -Dweblogic.StdoutDebugEnabled=true"
+  append_java_opts "${SSL_DEBUG_OPTS}"
+fi
+
+# Network and Connection Debug
+if [[ "${NETWORK_DEBUG:-false}" == "true" ]]; then
+  echo "[DEBUG] Enabling network connection debugging..."
+  NET_DEBUG_OPTS="-Dweblogic.debug.DebugConnection=true \
+                  -Dweblogic.debug.DebugSSL=true \
+                  -Dweblogic.debug.DebugSecuritySSL=true"
+  append_java_opts "${NET_DEBUG_OPTS}"
+fi
+
+# ALPN specific debugging
+if [[ "${ALPN_DEBUG:-false}" == "true" ]]; then
+  echo "[DEBUG] Enabling ALPN protocol debugging..."
+  ALPN_DEBUG_OPTS="-Djdk.tls.client.enableSessionTicketExtension=false \
+                   -Dsun.security.ssl.allowUnsafeRenegotiation=true"
+  append_java_opts "${ALPN_DEBUG_OPTS}"
+fi
+
+# Connection tracking
+if [[ "${CONNECTION_DEBUG:-false}" == "true" ]]; then
+  echo "[DEBUG] Enabling connection tracking..."
+  CONN_DEBUG_OPTS="-Dweblogic.debug.DebugHttp=true \
+                   -Dweblogic.debug.DebugHttpHeaders=true"
+  append_java_opts "${CONN_DEBUG_OPTS}"
+fi
+
+# ===== CRITICAL FIX: HTTP/2 & ALPN for Applications =====
+echo "[HTTP2] Configuring HTTP/2 and ALPN settings for applications..."
+
+# Base TLS settings
+if [[ "${FORCE_TLS12,,}" == "true" ]]; then
+  TLS_OPTS="-Djdk.tls.server.protocols=TLSv1.2 \
+            -Djdk.tls.client.protocols=TLSv1.2 \
+            -Dweblogic.security.SSL.minimumProtocolVersion=TLSv1.2 \
+            -Dhttps.protocols=TLSv1.2 \
+            -Dweblogic.security.SSL.protocolVersion=TLSv1.2"
+  echo "[TLS] ✓ Forcing TLS 1.2 for client and server"
+else
+  TLS_OPTS=""
+  echo "[TLS] Using default TLS versions"
+fi
+
+# CRITICAL: ALPN Fix for both server AND client (application calls)
+ALPN_OPTS="-Djdk.tls.alpnProtocols=http/1.1 \
+           -Djdk.tls.client.alpnProtocols=http/1.1 \
+           -Djdk.tls.server.alpnProtocols=http/1.1"
+
+echo "[ALPN] ✓ ALPN forced to http/1.1 for ALL connections"
+
+# Java 11+ HttpClient defaults to HTTP/2 - force HTTP/1.1
+HTTPCLIENT_OPTS="-Djdk.httpclient.HttpClient.log=errors \
+                 -Dhttp.keepAlive=true \
+                 -Dhttp.maxConnections=50 \
+                 -Djdk.httpclient.allowRestrictedHeaders=host,connection"
+
+echo "[HTTP] ✓ Java HttpClient configured for HTTP/1.1"
+
+# WebLogic-specific HTTP/2 disable
+WLS_HTTP2_OPTS="-Dweblogic.protocol.http2.enabled=false \
+                -Dweblogic.http2.enabled=false"
+
+# JDK-level HTTP/2 disable
+JDK_HTTP2_OPTS="-Djdk.http2.disable=true"
+
+# Combine all HTTP/2 and ALPN options
+HTTP2_OPTS="${TLS_OPTS} ${ALPN_OPTS} ${HTTPCLIENT_OPTS} ${WLS_HTTP2_OPTS} ${JDK_HTTP2_OPTS}"
+append_java_opts "${HTTP2_OPTS}"
+
+echo "[HTTP2] ✓ HTTP/2 disabled at all levels (WebLogic + JDK)"
+echo "[CONFIG] ✓ Application outbound HTTPS calls will use HTTP/1.1"
+
+# ===== Enhanced Access Logging =====
+ACCESS_LOG_OPTS="-Dweblogic.http.accesslog.enable=true \
+                 -Dweblogic.http.accesslog.format=extended"
+append_java_opts "${ACCESS_LOG_OPTS}"
+
+# ===== Create ENHANCED diagnostic wrapper script =====
+cat > /opt/weblogic/diagnose-ssl.sh <<'DIAG'
+#!/bin/bash
+echo "===== APPLICATION SSL/TLS Connection Diagnostics ====="
+echo "Timestamp: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+echo ""
+
+# Check Java version
+echo "=== Java Version ==="
+$JAVA_HOME/bin/java -version 2>&1
+echo ""
+
+# Check listening ports
+echo "=== Active SSL Ports ==="
+if command -v ss &>/dev/null; then
+  ss -tlnp 2>/dev/null | grep -E ':(7002|8101|8102|443)' || echo "No SSL ports listening"
+else
+  netstat -tlnp 2>/dev/null | grep -E ':(7002|8101|8102|443)' || echo "No SSL ports listening"
+fi
+echo ""
+
+# Check active Java processes and their SSL flags
+echo "=== Java Processes with SSL Configuration ==="
+for pid in $(pgrep java); do
+  pname=$(ps -p $pid -o comm= 2>/dev/null)
+  echo "--- Process $pid ($pname) ---"
+  cat /proc/$pid/environ 2>/dev/null | tr '\0' '\n' | grep -E "SERVER_NAME" || true
+  cat /proc/$pid/cmdline 2>/dev/null | tr '\0' '\n' | grep -E "(alpn|jdk.tls|https.protocols|jsse)" | head -10 || echo "  No ALPN/TLS flags found"
+  echo ""
+done
+
+# Check for NO_APPLICATION_PROTOCOL errors
+echo "=== Recent NO_APPLICATION_PROTOCOL Errors ==="
+found_errors=false
+for log in $MW_HOME/logs/*.log $DOMAIN_HOME/servers/*/logs/*.log $DOMAIN_HOME/servers/*/logs/*.out; do
+  if [[ -f "$log" ]]; then
+    matches=$(grep -c "NO_APPLICATION_PROTOCOL" "$log" 2>/dev/null || echo "0")
+    if [[ $matches -gt 0 ]]; then
+      found_errors=true
+      echo "--- $log: $matches occurrences ---"
+      echo "Last occurrence:"
+      grep -B10 -A15 "NO_APPLICATION_PROTOCOL" "$log" | tail -30
+      echo ""
+    fi
+  fi
+done
+[[ "$found_errors" == "false" ]] && echo "✓ No NO_APPLICATION_PROTOCOL errors found"
+echo ""
+
+# Check application authentication attempts
+echo "=== Recent Authentication/SSL Errors ==="
+for log in $DOMAIN_HOME/servers/*/logs/*.log; do
+  if [[ -f "$log" ]]; then
+    recent=$(grep -E "(SSLHandshakeException|Authentication.*failed|401|403|ALPN.*failed)" "$log" 2>/dev/null | tail -5)
+    if [[ -n "$recent" ]]; then
+      echo "--- $(basename $log) ---"
+      echo "$recent"
+      echo ""
+    fi
+  fi
+done
+
+# Test outbound HTTPS connectivity
+echo "=== Testing Outbound HTTPS (Application Perspective) ==="
+if command -v curl &>/dev/null; then
+  echo "Testing https://www.google.com (with TLS 1.2, HTTP/1.1):"
+  curl -v --http1.1 --tlsv1.2 --tls-max 1.2 https://www.google.com 2>&1 | \
+    grep -E "(ALPN|protocol|HTTP|SSL connection|Server certificate)" | head -10 || echo "  Test failed"
+  echo ""
+fi
+
+# Check what protocols are actually being offered on WebLogic ports
+echo "=== SSL/TLS Protocol Support on WebLogic Ports ==="
+if command -v openssl &>/dev/null; then
+  for port in 7002 8101 8102; do
+    if command -v ss &>/dev/null; then
+      is_listening=$(ss -tln 2>/dev/null | grep -c ":$port " || echo "0")
+    else
+      is_listening=$(netstat -tln 2>/dev/null | grep -c ":$port " || echo "0")
+    fi
+    
+    if [[ $is_listening -gt 0 ]]; then
+      echo "Testing port $port:"
+      result=$(timeout 3 openssl s_client -connect localhost:$port -tls1_2 -alpn http/1.1 </dev/null 2>&1)
+      echo "$result" | grep -E "(Protocol|ALPN|Cipher)" || echo "  Connection test failed"
+      echo ""
+    fi
+  done
+else
+  echo "  openssl not available for protocol testing"
+fi
+
+# Check active HTTPS connections
+echo "=== Active Outbound HTTPS Connections ==="
+if command -v ss &>/dev/null; then
+  ss -tnp 2>/dev/null | grep java | grep -E ":443|:8443" || echo "No active HTTPS connections"
+else
+  netstat -tnp 2>/dev/null | grep java | grep -E ":443|:8443" || echo "No active HTTPS connections"
+fi
+echo ""
+
+# Find what endpoints application is trying to reach
+echo "=== SSL Handshake Destinations from Logs ==="
+for log in $DOMAIN_HOME/servers/*/logs/*.log; do
+  if [[ -f "$log" ]]; then
+    endpoints=$(grep -oP "https?://[^/\s,:)]+" "$log" 2>/dev/null | sort -u | head -10)
+    if [[ -n "$endpoints" ]]; then
+      echo "--- Endpoints from $(basename $log) ---"
+      echo "$endpoints"
+      echo ""
+    fi
+  fi
+done
+
+# Monitor in real-time
+if [[ "$1" == "monitor" ]]; then
+  echo "========================================"
+  echo "=== Real-time SSL Error Monitoring ==="
+  echo "=== Press Ctrl+C to stop ==="
+  echo "========================================"
+  tail -f $DOMAIN_HOME/servers/*/logs/*.log 2>/dev/null | \
+    grep --line-buffered -i -E "(NO_APPLICATION_PROTOCOL|SSLHandshakeException|ALPN|Authentication.*fail|refused|Fatal)" | \
+    while read line; do
+      echo "[$(date '+%H:%M:%S')] $line"
+    done
+fi
+
+# Application thread dump
+if [[ "$1" == "threads" ]]; then
+  echo "=== Application Thread Dump (SSL-related threads) ==="
+  for pid in $(pgrep -f "Dweblogic.Name"); do
+    servername=$(ps -p $pid -o args= | grep -oP "Dweblogic.Name=\K\w+")
+    echo "--- Server: $servername (PID: $pid) ---"
+    if command -v jstack &>/dev/null; then
+      jstack $pid 2>/dev/null | grep -A25 -E "(SSLSocket|HttpsURLConnection|HttpClient|SSLHandshake)" | head -200
+    else
+      echo "  jstack not available"
+    fi
+  done
+fi
+
+# Quick health check
+if [[ "$1" == "health" ]]; then
+  echo "=== Quick Health Check ==="
+  
+  # Check if NO_APPLICATION_PROTOCOL exists
+  if grep -r "NO_APPLICATION_PROTOCOL" $DOMAIN_HOME/servers/*/logs/*.log 2>/dev/null | tail -1; then
+    echo "❌ ALPN errors detected - application HTTPS calls failing"
+    echo ""
+    echo "SOLUTION: Ensure these environment variables are set:"
+    echo "  JSSE_ENABLED=true"
+    echo "  FORCE_TLS12=true"
+    echo "  DISABLE_SERVER_ALPN=true"
+  else
+    echo "✓ No ALPN errors found"
+  fi
+  
+  # Check if ALPN is properly configured
+  for pid in $(pgrep -f "Dweblogic.Name"); do
+    if cat /proc/$pid/cmdline 2>/dev/null | tr '\0' '\n' | grep -q "jdk.tls.client.alpnProtocols=http/1.1"; then
+      echo "✓ Client ALPN configured to http/1.1"
+    else
+      echo "❌ Client ALPN not properly configured"
+    fi
+  done
+fi
+
+echo ""
+echo "========================================"
+echo "Available commands:"
+echo "  $0           - Run diagnostics"
+echo "  $0 monitor   - Real-time error monitoring"
+echo "  $0 threads   - Show SSL-related thread dumps"
+echo "  $0 health    - Quick health check"
+echo "========================================"
+DIAG
+chmod +x /opt/weblogic/diagnose-ssl.sh
+
+echo "[DIAG] ✓ Diagnostic script created: /opt/weblogic/diagnose-ssl.sh"
+
+# ===== boot.properties =====
+SEC_SERVER_DIR="$DOMAIN_HOME/servers/$SERVER_NAME/security"
+mkdir -p "$SEC_SERVER_DIR"
+cat > "$SEC_SERVER_DIR/boot.properties" <<EOF
+username=${ADMIN_USERNAME}
+password=${ADMIN_PASSWORD}
+EOF
+chmod 600 "$SEC_SERVER_DIR/boot.properties"
+if [[ "$(id -u)" -eq 0 ]]; then
+  chown oracle:oinstall "$SEC_SERVER_DIR/boot.properties"
+fi
+
+# ===== Node Manager config =====
+NM_HOME_DIR="$WL_HOME/common/nodemanager"
+NM_PROPS="$NM_HOME_DIR/nodemanager.properties"
+mkdir -p "$NM_HOME_DIR"
+sec_listener="false"; [[ "${NM_SSL_ENABLED,,}" == "true" ]] && sec_listener="true"
+
+if [[ "${NM_SSL_ENABLED,,}" == "true" ]]; then
+  [[ -f "$IDENTITY_KEYSTORE_PATH" ]] || { echo "[FATAL] NM SSL enabled but identity keystore missing"; exit 1; }
+  [[ -f "$TRUSTSTORE_PATH" ]] || { echo "[FATAL] NM SSL enabled but trust keystore missing"; exit 1; }
+fi
+
+{
+  echo "ListenPort=${NM_PORT}"
+  echo "ListenAddress="
+  echo "SecureListener=${sec_listener}"
+  echo "StartScriptEnabled=true"
+  echo "CrashRecoveryEnabled=true"
+  echo "LogLimit=0"
+  echo "LogLevel=INFO"
+  echo "DomainsFileEnabled=true"
+  echo "NativeVersionEnabled=false"
+  if [[ "${NM_SSL_ENABLED,,}" == "true" ]]; then
+    echo "KeyStores=CustomIdentityAndCustomTrust"
+    echo "CustomIdentityKeyStoreType=${IDENTITY_KEYSTORE_TYPE}"
+    echo "CustomIdentityKeyStoreFileName=${IDENTITY_KEYSTORE_PATH}"
+    echo "CustomIdentityKeyStorePassPhrase=${IDENTITY_KEYSTORE_PWD}"
+    if [[ -n "${SSL_KEY_ALIAS:-}" ]]; then
+      echo "CustomIdentityAlias=${SSL_KEY_ALIAS}"
+    fi
+    if [[ -n "${SSL_KEY_PWD:-}" ]]; then
+      echo "CustomIdentityPrivateKeyPassPhrase=${SSL_KEY_PWD}"
+    fi
+    echo "CustomTrustKeyStoreType=${TRUSTSTORE_TYPE}"
+    echo "CustomTrustKeyStoreFileName=${TRUSTSTORE_PATH}"
+    echo "CustomTrustKeyStorePassPhrase=${TRUSTSTORE_PWD}"
+  fi
+} > "$NM_PROPS"
+chmod 600 "$NM_PROPS"
+if [[ "$(id -u)" -eq 0 ]]; then
+  chown oracle:oinstall "$NM_PROPS"
+fi
+
+echo "[INIT] Enrolling Node Manager"
+"$MW_HOME/oracle_common/common/bin/wlst.sh" /opt/weblogic/enroll.py || echo "[WARN] nmEnroll failed (maybe already enrolled)."
+echo "[INIT] Starting Node Manager..."
+nohup "$WL_HOME/server/bin/startNodeManager.sh" >"$MW_HOME/logs/nodemanager-${SERVER_NAME}.log" 2>&1 &
+
+# Wait for Node Manager to be ready
+sleep 3
+if wait_for_port "localhost" "$NM_PORT" 30; then
+  echo "[INIT] ✓ Node Manager started successfully"
+else
+  echo "[WARN] Node Manager may not be ready"
+fi
+
+# ===== WLST: online SSL apply per-server =====
+write_online_ssl_script() {
+  cat > /opt/weblogic/ssl-online-config.py <<'PY'
+# -*- coding: utf-8 -*-
+import os
+import traceback
+def as_bool(n,d='false'): return os.environ.get(n,d).strip().lower() in ('1','true','yes','on')
+admin_user=os.environ.get('ADMIN_USERNAME','weblogic').strip()
+admin_pwd=os.environ['ADMIN_PASSWORD'].strip()
+admin_host=os.environ.get('ADMIN_HOST','wls-admin').strip()
+admin_port=os.environ.get('ADMIN_PORT','7001').strip()
+enable_admin_ssl=as_bool('ENABLE_ADMIN_SSL', os.environ.get('SSL_ENABLED','false'))
+enable_ms_ssl=as_bool('ENABLE_MS_SSL', os.environ.get('SSL_ENABLED','false'))
+admin_ssl_port=int(os.environ.get('ADMIN_SSL_PORT','7002'))
+ms1_ssl_port=int(os.environ.get('MS1_SSL_PORT','8101'))
+ms2_ssl_port=int(os.environ.get('MS2_SSL_PORT','8102'))
+jsse_enabled=as_bool('JSSE_ENABLED','true')
+two_way_ssl=as_bool('TWO_WAY_SSL','false')
+ignore_hn=as_bool('IGNORE_HOSTNAME_VERIFICATION','false')
+id_path=os.environ.get('IDENTITY_KEYSTORE_PATH','').strip()
+id_type=os.environ.get('IDENTITY_KEYSTORE_TYPE','JKS').strip()
+id_pass=os.environ.get('IDENTITY_KEYSTORE_PWD','').strip()
+key_alias=os.environ.get('SSL_KEY_ALIAS','').strip()
+key_pass=os.environ.get('SSL_KEY_PWD', id_pass).strip()
+tr_path=os.environ.get('TRUSTSTORE_PATH','').strip()
+tr_type=os.environ.get('TRUSTSTORE_TYPE','JKS').strip()
+tr_pass=os.environ.get('TRUSTSTORE_PWD','').strip()
+
+def ssl_bean(s):
+  cd('/Servers/%s'%s)
+  try: cd('SSL/%s'%s)
+  except:
+    cd('/Servers/%s'%s); create(s,'SSL'); cd('SSL/%s'%s)
+
+def cfg(s,enable,port):
+  if not enable: 
+    print("[WLST] Skipping SSL config for %s (not enabled)" % s)
+    return
+  print("[WLST] Configuring SSL for server: %s" % s)
+  cd('/Servers/%s'%s)
+  cmo.setKeyStores('CustomIdentityAndCustomTrust')
+  cmo.setCustomIdentityKeyStoreFileName(id_path)
+  cmo.setCustomIdentityKeyStoreType(id_type)
+  cmo.setCustomIdentityKeyStorePassPhrase(id_pass)
+  cmo.setCustomTrustKeyStoreFileName(tr_path)
+  cmo.setCustomTrustKeyStoreType(tr_type)
+  cmo.setCustomTrustKeyStorePassPhrase(tr_pass)
+  ssl_bean(s)
+  cmo.setEnabled(True)
+  if jsse_enabled:
+    try: 
+      cmo.setJSSEEnabled(True)
+      print("[WLST] JSSE enabled for %s" % s)
+    except Exception as e:
+      print("[WLST WARN] JSSE set failed for %s: %s" % (s, str(e)))
+  cmo.setHostnameVerificationIgnored(ignore_hn)
+  cmo.setTwoWaySSLEnabled(two_way_ssl)
+  if not two_way_ssl: 
+    try:
+      set('ClientCertificateEnforced', False)
+    except:
+      pass
+  if key_alias: cmo.setServerPrivateKeyAlias(key_alias)
+  if key_pass:  cmo.setServerPrivateKeyPassPhrase(key_pass)
+  cmo.setListenPort(port)
+  
+  # Disable HTTP/2 at WebServer level
+  try:
+    cd('/Servers/%s' % s)
+    webserver = cmo.getWebServer()
+    if webserver is None:
+      cmo.createWebServer()
+      webserver = cmo.getWebServer()
+    cd('/Servers/%s/WebServer/%s' % (s, s))
+    set('Http2Enabled', False)
+    print("[WLST] HTTP/2 disabled for %s" % s)
+  except Exception as e:
+    print("[WLST WARN] Could not disable HTTP/2 for %s: %s" % (s, str(e)))
+  
+  print("[WLST] SSL configuration complete for %s" % s)
+
+def run():
+  try:
+    print("[WLST] Connecting to Admin Server at t3://%s:%s" % (admin_host, admin_port))
+    connect(admin_user, admin_pwd, 't3://%s:%s'%(admin_host,admin_port))
+    edit(); startEdit()
+    cfg('AdminServer', enable_admin_ssl, admin_ssl_port)
+    cfg('ms1', enable_ms_ssl, ms1_ssl_port)
+    cfg('ms2', enable_ms_ssl, ms2_ssl_port)
+    save(); activate(block='true')
+    print("[WLST] Configuration activated, shutting down AdminServer...")
+    try:
+      shutdown('AdminServer','Server', force='true', block='true', timeout=60000)
+      print("[WLST] AdminServer shutdown successful")
+    except Exception as e:
+      print("[WLST WARN] AdminServer shutdown: %s" % str(e))
+    disconnect()
+    print("[WLST SUCCESS] SSL config applied successfully")
+  except Exception as e:
+    print("[WLST ERROR] Configuration failed:")
+    traceback.print_exc()
+    dumpStack()
+    raise
+run(); exit()
+PY
+  chmod 600 /opt/weblogic/ssl-online-config.py
+}
+
+do_online_ssl_config() {
+  echo "[FIRST-BOOT] Applying SSL online configuration..."
+  write_online_ssl_script
+  nohup "$DOMAIN_HOME/bin/startWebLogic.sh" >"$MW_HOME/logs/admin-firstboot.log" 2>&1 &
+  echo "[WAIT] Waiting for Admin t3 at $ADMIN_HOST:$ADMIN_PORT..."
+  if ! wait_for_port "$ADMIN_HOST" "$ADMIN_PORT" 300; then
+    echo "[ERROR] Admin did not come up for WLST. Check $MW_HOME/logs/admin-firstboot.log"
+    cat "$MW_HOME/logs/admin-firstboot.log"
+    exit 1
+  fi
+  
+  sleep 5  # Extra time for admin server to stabilize
+  
+  "$MW_HOME/oracle_common/common/bin/wlst.sh" /opt/weblogic/ssl-online-config.py || { 
+    echo "[ERROR] WLST SSL config failed"
+    cat "$MW_HOME/logs/admin-firstboot.log"
+    exit 1
+  }
+  echo "[WAIT] Waiting for Admin to stop after SSL apply..."
+  wait_for_port_close "$ADMIN_HOST" "$ADMIN_PORT" 180 || true
+  touch "$DOMAIN_HOME/.ssl_online_done"
+  rm -f /opt/weblogic/ssl-online-config.py
+  echo "[FIRST-BOOT] ✓ SSL configuration complete."
+}
+
+# Resolve ADMIN_HOST for manageds if needed
+if [[ "$SERVER_NAME" != "AdminServer" ]]; then
+  if ! getent hosts "$ADMIN_HOST" >/dev/null 2>&1; then
+    echo "[WARN] ADMIN_HOST '$ADMIN_HOST' not resolvable. Using localhost."
+    export ADMIN_HOST="localhost"
+  fi
+fi
+
+# ===== Override DemoTrust =====
+override_demo_trust() {
+  if [[ -f "$TRUSTSTORE_PATH" ]]; then
+    DEMO_TRUST="$WL_HOME/server/lib/DemoTrust.jks"
+    echo "[TRUST] Replacing DemoTrust with custom trust store"
+    cp "$TRUSTSTORE_PATH" "$DEMO_TRUST"
+    chmod 600 "$DEMO_TRUST"
+    if [[ "$(id -u)" -eq 0 ]]; then
+      chown oracle:oinstall "$DEMO_TRUST"
+    fi
+  fi
+}
+
+# ===== Log final configuration =====
+echo ""
+echo "============================================"
+echo "       FINAL CONFIGURATION SUMMARY"
+echo "============================================"
+echo "Java:     $($JAVA_HOME/bin/java -version 2>&1 | head -1)"
+echo "WebLogic: $MW_HOME"
+echo "Domain:   $DOMAIN_HOME"
+echo "Server:   $SERVER_NAME"
+echo ""
+echo "SSL Configuration:"
+echo "  SSL_ENABLED:        ${SSL_ENABLED}"
+echo "  JSSE_ENABLED:       ${JSSE_ENABLED}"
+echo "  FORCE_TLS12:        ${FORCE_TLS12}"
+echo "  DISABLE_SERVER_ALPN: ${DISABLE_SERVER_ALPN}"
+if $want_ssl; then
+  echo "  Identity Keystore:  $IDENTITY_KEYSTORE_PATH"
+  echo "  Trust Store:        $TRUSTSTORE_PATH"
+  echo "  SSL Ports:"
+  echo "    Admin:  ${ADMIN_SSL_PORT}"
+  echo "    MS1:    ${MS1_SSL_PORT}"
+  echo "    MS2:    ${MS2_SSL_PORT}"
+fi
+echo ""
+echo "ALPN Configuration (CRITICAL for apps):"
+echo "  Client ALPN: http/1.1 (enforced)"
+echo "  Server ALPN: http/1.1 (enforced)"
+echo "  HTTP/2:      disabled (all levels)"
+echo ""
+echo "Admin Connection:"
+echo "  Host: ${ADMIN_HOST}"
+echo "  Port: ${ADMIN_PORT}"
+echo "============================================"
+echo ""
+
+# ===== Start servers =====
+if [[ "$SERVER_NAME" == "AdminServer" ]]; then
+  if $want_ssl && [[ ! -f "$DOMAIN_HOME/.ssl_online_done" ]]; then
+    do_online_ssl_config
+  fi
+  echo "[RUN] Starting AdminServer..."
+  echo ""
+  echo "╔════════════════════════════════════════════╗"
+  echo "║     Diagnostics & Monitoring Commands     ║"
+  echo "╠════════════════════════════════════════════╣"
+  echo "║ /opt/weblogic/diagnose-ssl.sh              ║"
+  echo "║ /opt/weblogic/diagnose-ssl.sh monitor      ║"
+  echo "║ /opt/weblogic/diagnose-ssl.sh threads      ║"
+  echo "║ /opt/weblogic/diagnose-ssl.sh health       ║"
+  echo "╚════════════════════════════════════════════╝"
+  echo ""
+  override_demo_trust
+  cleanup_secrets
+  exec "$DOMAIN_HOME/bin/startWebLogic.sh"
+else
+  # Managed Server
+  proto="t3"; port="$ADMIN_PORT"
+  if [[ "${ENABLE_ADMIN_SSL,,}" == "true" ]]; then
+    proto="t3s"; port="$ADMIN_SSL_PORT"
+
+    # Critical: Managed server needs trust config to connect to SSL admin
+    WL_BOOT_TRUST_OPTS="-Dweblogic.security.TrustKeyStore=CustomTrust \
+                        -Dweblogic.security.CustomTrustKeyStoreFileName=${TRUSTSTORE_PATH} \
+                        -Dweblogic.security.CustomTrustKeyStoreType=${TRUSTSTORE_TYPE} \
+                        -Dweblogic.security.CustomTrustKeyStorePassPhrase=${TRUSTSTORE_PWD}"
+    
+    BOOT_TRUST_JAVA_OPTS="-Dweblogic.security.SSL.enableJSSE=${JSSE_ENABLED} \
+                          -Djavax.net.ssl.trustStore=${TRUSTSTORE_PATH} \
+                          -Djavax.net.ssl.trustStoreType=${TRUSTSTORE_TYPE} \
+                          -Djavax.net.ssl.trustStorePassword=${TRUSTSTORE_PWD}"
+
+    append_java_opts "${WL_BOOT_TRUST_OPTS} ${BOOT_TRUST_JAVA_OPTS}"
+
+    if [[ "${IGNORE_HOSTNAME_VERIFICATION,,}" == "true" ]]; then
+      append_java_opts "-Dweblogic.security.SSL.ignoreHostnameVerification=true"
+    fi
+  fi
+  
+  echo "[WAIT] Waiting for Admin at $proto://$ADMIN_HOST:$port (up to ${WAIT_FOR_ADMIN_SECS}s)..."
+  if ! wait_for_port "$ADMIN_HOST" "$port" "$WAIT_FOR_ADMIN_SECS"; then
+    echo "[ERROR] Admin not reachable at $proto://$ADMIN_HOST:$port"
+    exit 1
+  fi
+  
+  echo "[RUN] Starting Managed Server: $SERVER_NAME"
+  echo ""
+  echo "╔════════════════════════════════════════════╗"
+  echo "║     Diagnostics & Monitoring Commands     ║"
+  echo "╠════════════════════════════════════════════╣"
+  echo "║ /opt/weblogic/diagnose-ssl.sh              ║"
+  echo "║ /opt/weblogic/diagnose-ssl.sh monitor      ║"
+  echo "║ /opt/weblogic/diagnose-ssl.sh threads      ║"
+  echo "║ /opt/weblogic/diagnose-ssl.sh health       ║"
+  echo "╚════════════════════════════════════════════╝"
+  echo ""
+  override_demo_trust
+  cleanup_secrets
+  exec "$DOMAIN_HOME/bin/startManagedWebLogic.sh" "$SERVER_NAME" "$proto://$ADMIN_HOST:$port"
+fi

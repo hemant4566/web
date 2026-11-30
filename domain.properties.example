@@ -1,0 +1,14 @@
+# NOT secret. Copy to domain.properties and edit. Used by:  docker compose --env-file domain.properties ...
+# Names: lowercase letters, digits, hyphens (they are also container/host names).
+# Names and ports are written into the domain on first start; to change them later, recreate the domain.
+WLS_IMAGE=container-registry.oracle.com/middleware/weblogic:15.1.1.0-generic-jdk21-ol9
+DOMAIN_NAME=prod_domain
+CLUSTER_NAME=cluster1
+ADMIN_PORT=9002
+MS1_NAME=app-node-a
+MS1_PORT=8501
+MS2_NAME=app-node-b
+MS2_PORT=8502
+ADMIN_MEM_ARGS=-Xms512m -Xmx1g
+MS1_MEM_ARGS=-Xms1g -Xmx2g
+MS2_MEM_ARGS=-Xms1g -Xmx2g

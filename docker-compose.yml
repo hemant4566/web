@@ -1,0 +1,271 @@
+# WebLogic 15.1.1: 1 Admin Server + 2 Managed Servers (cluster), SSL, secured production mode.
+#
+#   docker compose --env-file domain.properties up -d --wait admin      # 1. Admin (creates the domain the first time)
+#   docker compose --env-file domain.properties up -d --wait ms1 ms2    # 2. both Managed Servers
+#
+# The managed servers run under Node Manager, so they can be stopped/started from the console
+# (WebLogic Remote Console, in the browser at https://127.0.0.1:${ADMIN_PORT}/rconsole).
+#
+# Non-secret settings: domain.properties (names, ports).
+# Secrets: ./secrets/* -> mounted read-only at /run/secrets inside the containers.
+#   They are never copied into a Docker volume, never put in an image, never shown by `docker inspect`.
+#   The boot identity (user/password) is copied at start into a RAM-only tmpfs (/run/wls),
+#   where WebLogic encrypts it; it disappears when the container stops.
+
+x-wls: &wls
+  image: ${WLS_IMAGE}
+  env_file: domain.properties
+  restart: unless-stopped
+  networks: [wls-net]
+  tmpfs:
+    - /run/wls:mode=1777
+  volumes:
+    - wls-domain:/u01/oracle/user_projects
+  secrets: [wls_admin, keystore_password, identity.p12, trust.p12, app_env]
+  entrypoint: ["/bin/bash", "-c"]
+# Every server's start command (inline, no script files) does the same three things first:
+#   load the secret app environment, put the boot identity in RAM (/run/wls), point WebLogic at it.
+
+services:
+  # One-shot: makes the domain volume writable for the oracle user (runs automatically before admin).
+  volume-init:
+    image: ${WLS_IMAGE}
+    user: root
+    entrypoint: ["chown", "oracle", "/u01/oracle/user_projects"]
+    volumes:
+      - wls-domain:/u01/oracle/user_projects
+    restart: "no"
+
+  admin:
+    <<: *wls
+    container_name: wlsadmin
+    hostname: wlsadmin
+    ports:
+      - "127.0.0.1:${ADMIN_PORT}:${ADMIN_PORT}"
+    environment:
+      USER_MEM_ARGS: ${ADMIN_MEM_ARGS:--Xms512m -Xmx1g}
+      DERBY_FLAG: "false"   # do not start the unused Java DB sample database
+    stop_grace_period: 120s
+    # First start only: builds the domain (admin + 2 managed servers + cluster + SSL) with WLST,
+    # using names/ports from domain.properties and passwords/keystores from /run/secrets.
+    # The WLST below contains no secrets; it reads them from /run/secrets while it runs.
+    command:
+      - |
+        set -e
+        set -a; . /run/secrets/app_env; set +a
+        install -m 600 /run/secrets/wls_admin /run/wls/boot.properties
+        export JAVA_OPTIONS="$${JAVA_OPTIONS:-} -Dweblogic.system.BootIdentityFile=/run/wls/boot.properties"
+        D=/u01/oracle/user_projects/domains/$${DOMAIN_NAME}
+        if [ ! -f $$D/config/config.xml ]; then
+        echo "No domain yet: creating $$D"
+        cat > /tmp/create-domain.py <<'WLST'
+        import os
+        e = os.environ
+        def sec(n):
+            f = open('/run/secrets/' + n); v = f.read().strip(); f.close(); return v
+        cred = dict([l.split('=', 1) for l in sec('wls_admin').splitlines() if '=' in l])
+        ks = sec('keystore_password')
+        ms = [(e['MS1_NAME'], int(e['MS1_PORT'])), (e['MS2_NAME'], int(e['MS2_PORT']))]
+        cl = e.get('CLUSTER_NAME', 'cluster1')
+        def ssl(name, port):
+            cd('/Servers/' + name)
+            set('ListenPortEnabled', 'false')
+            set('KeyStores', 'CustomIdentityAndCustomTrust')
+            set('CustomIdentityKeyStoreFileName', '/run/secrets/identity.p12')
+            set('CustomIdentityKeyStoreType', 'PKCS12')
+            set('CustomIdentityKeyStorePassPhraseEncrypted', ks)
+            set('CustomTrustKeyStoreFileName', '/run/secrets/trust.p12')
+            set('CustomTrustKeyStoreType', 'PKCS12')
+            create(name, 'SSL'); cd('SSL/' + name)
+            set('Enabled', 'true'); set('ListenPort', port)
+            set('ServerPrivateKeyAlias', 'wls-identity')
+            set('ServerPrivateKeyPassPhraseEncrypted', ks)
+        readTemplate('/u01/oracle/wlserver/common/templates/wls/wls.jar')
+        setOption('DomainName', e['DOMAIN_NAME']); setOption('ServerStartMode', 'secure')
+        cd('/Security/base_domain/User/weblogic')
+        cmo.setName(cred['username'].strip()); cmo.setPassword(cred['password'].strip())
+        cd('/'); set('AdministrationPort', int(e.get('ADMIN_PORT', '9002'))); set('AdministrationPortEnabled', 'true')
+        create(cl, 'Cluster'); cd('/Clusters/' + cl)
+        set('ClusterMessagingMode', 'unicast'); set('ClusterAddress', ','.join(['%s:%d' % m for m in ms]))
+        ssl('AdminServer', 7002); cd('/Servers/AdminServer'); set('ListenAddress', '')
+        # Node Manager credentials = the admin login (so the console can start/stop managed servers)
+        cd('/SecurityConfiguration/base_domain')
+        set('NodeManagerUsername', cred['username'].strip()); set('NodeManagerPasswordEncrypted', cred['password'].strip())
+        for n, p in ms:
+            cd('/'); create(n, 'Server'); cd('/Servers/' + n); set('ListenAddress', n)
+            ssl(n, p); assign('Server', n, 'Cluster', cl)
+            # One "machine" per managed server: its container's Node Manager (SSL, port 5556)
+            m = 'machine-' + n
+            cd('/'); create(m, 'UnixMachine'); cd('/Machines/' + m); create(m, 'NodeManager'); cd('NodeManager/' + m)
+            set('NMType', 'SSL'); set('ListenAddress', n); set('ListenPort', 5556)
+            assign('Server', n, 'Machine', m)
+        # Browser console (WebLogic Remote Console, hosted on the Admin Server)
+        cd('/'); create('weblogic-remote-console', 'AppDeployment'); cd('/AppDeployments/weblogic-remote-console')
+        set('SourcePath', '/u01/oracle/wlserver/server/lib/wls-remote-console.war'); set('StagingMode', 'nostage')
+        assign('AppDeployment', 'weblogic-remote-console', 'Target', 'AdminServer')
+        writeDomain('/u01/oracle/user_projects/domains/' + e['DOMAIN_NAME']); closeTemplate()
+        print('Domain created'); exit()
+        WLST
+        wlst.sh /tmp/create-domain.py
+        rm -f /tmp/create-domain.py
+        [ -f $$D/config/config.xml ] || { echo "Domain creation failed (see WLST output above)"; exit 1; }
+        fi
+        exec $$D/startWebLogic.sh
+    depends_on:
+      volume-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -ksf https://$$HOSTNAME:${ADMIN_PORT}/weblogic/ready || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      start_period: 300s
+
+  ms1: &ms
+    <<: *wls
+    container_name: ${MS1_NAME}
+    hostname: ${MS1_NAME}
+    ports:
+      - "${MS1_PORT}:${MS1_PORT}"
+    environment:
+      USER_MEM_ARGS: ${MS1_MEM_ARGS:-${MS_MEM_ARGS:--Xms1g -Xmx2g}}
+      SERVER_NAME: ${MS1_NAME}
+      DERBY_FLAG: "false"
+      # Trust the admin's certificate on the first connection (trust store holds public certs only, no password).
+      TRUST_OPTS: -Dweblogic.security.TrustKeyStore=CustomTrust -Dweblogic.security.CustomTrustKeyStoreFileName=/run/secrets/trust.p12 -Dweblogic.security.CustomTrustKeyStoreType=PKCS12
+    stop_grace_period: 120s
+    # Runs Node Manager (main process, settings in RAM), then asks the admin to start this server through
+    # Node Manager -- the same call as "Start" in the console. So the console can stop/start the server
+    # while the container keeps running; Node Manager also restarts the server if it crashes.
+    command:
+      - |
+        set -e
+        set -a; . /run/secrets/app_env; set +a
+        install -m 600 /run/secrets/wls_admin /run/wls/boot.properties
+        export JAVA_OPTIONS="$${JAVA_OPTIONS:-} $${TRUST_OPTS} -Dweblogic.system.BootIdentityFile=/run/wls/boot.properties"
+        D=/u01/oracle/user_projects/domains/$${DOMAIN_NAME}
+        A=https://wlsadmin:$${ADMIN_PORT}
+        # Node Manager settings: rebuilt in RAM at every start (Node Manager encrypts the passphrase there).
+        NM=/run/wls/nm; mkdir -p $$NM; KS=$$(tr -d '\r\n' < /run/secrets/keystore_password)
+        echo "$${DOMAIN_NAME}=$$D" > $$NM/nodemanager.domains
+        cat > $$NM/nodemanager.properties <<NMPROPS
+        ListenAddress=$${SERVER_NAME}
+        ListenPort=5556
+        SecureListener=true
+        AuthenticationEnabled=true
+        NodeManagerHome=$$NM
+        DomainsFile=$$NM/nodemanager.domains
+        DomainsFileEnabled=true
+        LogFile=$$NM/nodemanager.log
+        LogToStderr=true
+        LogLevel=INFO
+        JavaHome=$${JAVA_HOME}
+        CrashRecoveryEnabled=false
+        NativeVersionEnabled=true
+        QuitEnabled=false
+        StateCheckInterval=500
+        weblogic.StartScriptEnabled=true
+        weblogic.StartScriptName=startWebLogic.sh
+        weblogic.StopScriptEnabled=false
+        KeyStores=CustomIdentityAndCustomTrust
+        CustomIdentityKeyStoreFileName=/run/secrets/identity.p12
+        CustomIdentityKeyStoreType=PKCS12
+        CustomIdentityKeyStorePassPhrase=$$KS
+        CustomIdentityAlias=wls-identity
+        CustomIdentityPrivateKeyPassPhrase=$$KS
+        CustomTrustKeyStoreFileName=/run/secrets/trust.p12
+        CustomTrustKeyStoreType=PKCS12
+        NMPROPS
+        unset KS; chmod 600 $$NM/nodemanager.properties
+        # Admin login for the start request below, kept in RAM only.
+        U=$$(sed -n 's/^username=//p' /run/secrets/wls_admin | tr -d '\r'); P=$$(sed -n 's/^password=//p' /run/secrets/wls_admin | tr -d '\r')
+        printf 'user = "%s:%s"\n' "$$U" "$$P" > /run/wls/curl.cfg; unset U P; chmod 600 /run/wls/curl.cfg
+        # Show the managed server's own log in `docker logs`.
+        L=$$D/servers/$${SERVER_NAME}/logs; mkdir -p $$L; touch $$L/$${SERVER_NAME}.out
+        tail -n0 -F $$L/$${SERVER_NAME}.out 2>/dev/null &
+        # Once Node Manager listens, ask the admin to start this server (same as "Start" in the console).
+        ( until (exec 3<>/dev/tcp/$${SERVER_NAME}/5556) 2>/dev/null; do sleep 2; done
+          echo "Node Manager is up; asking the Admin Server to start $${SERVER_NAME}"
+          # Retried: right after a container restart the admin may still report the old state for a few seconds.
+          for i in $$(seq 1 30); do
+            c=$$(curl -ks -K /run/wls/curl.cfg -X POST -H 'X-Requested-By: docker' -H 'Content-Type: application/json' \
+              -H 'Accept: application/json' -d '{}' -o /dev/null -w '%{http_code}' \
+              $$A/management/weblogic/latest/domainRuntime/serverLifeCycleRuntimes/$${SERVER_NAME}/start)
+            echo "start request for $${SERVER_NAME}: HTTP $$c"; [ "$$c" = 200 ] && break; sleep 10
+          done ) &
+        # docker stop: shut the managed server down cleanly first, then Node Manager.
+        wls_pids() { for p in /proc/[0-9]*; do [ "$$(readlink $$p/exe 2>/dev/null)" = "$${JAVA_HOME}/bin/java" ] && tr '\0' ' ' < $$p/cmdline | grep -q ' weblogic.Server' && echo $${p#/proc/}; done; true; }
+        on_stop() { echo "Container stopping: shutting down $${SERVER_NAME}"; kill -TERM $$(wls_pids) 2>/dev/null || true
+          for i in $$(seq 1 90); do [ -z "$$(wls_pids)" ] && break; sleep 1; done; kill -TERM $$NMPID 2>/dev/null || true; }
+        trap on_stop TERM INT
+        export NODEMGR_HOME=$$NM
+        JAVA_OPTIONS="$$JAVA_OPTIONS -Dweblogic.RootDirectory=$$D" /u01/oracle/wlserver/server/bin/startNodeManager.sh &
+        NMPID=$$!
+        set +e; wait $$NMPID; wait $$NMPID 2>/dev/null; exit 0
+    depends_on:
+      admin:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -ksf https://$$HOSTNAME:${ADMIN_PORT}/weblogic/ready || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      start_period: 300s
+
+  ms2:
+    <<: *ms
+    container_name: ${MS2_NAME}
+    hostname: ${MS2_NAME}
+    ports:
+      - "${MS2_PORT}:${MS2_PORT}"
+    environment:
+      USER_MEM_ARGS: ${MS2_MEM_ARGS:-${MS_MEM_ARGS:--Xms1g -Xmx2g}}
+      SERVER_NAME: ${MS2_NAME}
+      DERBY_FLAG: "false"
+      TRUST_OPTS: -Dweblogic.security.TrustKeyStore=CustomTrust -Dweblogic.security.CustomTrustKeyStoreFileName=/run/secrets/trust.p12 -Dweblogic.security.CustomTrustKeyStoreType=PKCS12
+
+  # Optional, one time, for TESTING only: self-signed keystores into ./secrets
+  #   docker compose --env-file domain.properties run --rm test-certs
+  # In production put your CA-issued identity.p12 / trust.p12 into ./secrets instead.
+  test-certs:
+    image: ${WLS_IMAGE}
+    profiles: [setup]
+    user: root
+    network_mode: none
+    env_file: domain.properties
+    volumes:
+      - ./secrets:/certs
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - >-
+        set -e; cd /certs; P=$$(cat keystore_password);
+        S=dns:wlsadmin,dns:wlsadmin.wls-net,dns:localhost,ip:127.0.0.1;
+        S=$$S,dns:$${MS1_NAME},dns:$${MS1_NAME}.wls-net,dns:$${MS2_NAME},dns:$${MS2_NAME}.wls-net;
+        rm -f identity.p12 trust.p12;
+        keytool -genkeypair -alias wls-identity -keyalg RSA -keysize 2048 -validity 365 -dname CN=wlsadmin
+        -ext SAN=$$S -keystore identity.p12 -storetype PKCS12 -storepass "$$P" -keypass "$$P";
+        keytool -exportcert -alias wls-identity -keystore identity.p12 -storepass "$$P" -file /tmp/server.crt;
+        keytool -J-Dkeystore.pkcs12.certProtectionAlgorithm=NONE -J-Dkeystore.pkcs12.macAlgorithm=NONE
+        -importcert -noprompt -alias wls-identity -file /tmp/server.crt -keystore trust.p12 -storetype PKCS12 -storepass "$$P";
+        chmod 644 identity.p12 trust.p12; echo "Test keystores written to ./secrets"
+    restart: "no"
+
+networks:
+  wls-net:
+    name: wls-net
+
+volumes:
+  wls-domain:
+    name: wls-domain
+
+secrets:
+  wls_admin:
+    file: ./secrets/admin.properties
+  keystore_password:
+    file: ./secrets/keystore_password
+  identity.p12:
+    file: ./secrets/identity.p12
+  trust.p12:
+    file: ./secrets/trust.p12
+  app_env:
+    file: ./secrets/app.env
